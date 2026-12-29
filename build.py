@@ -1,4 +1,5 @@
 """Mirror lin's published edition using anonymous, read-only HTTP requests."""
+import hashlib
 import json
 import os
 import re
@@ -109,6 +110,9 @@ def snapshot(root, run_id):
 
     # Fresh staging on every attempt. Removed articles and images never survive.
     paths, media = set(), set()
+    edition_root = root / "editions" / version
+    freshness = Path(__file__).with_name("freshness.js").read_text("utf-8")
+    reader = None
 
     def batch(number):
         return public_data(f"?v={version}&part={number}")
@@ -131,10 +135,19 @@ def snapshot(root, run_id):
                     page.feed(text)
                     media.update(page.paths)
                     marker = f'<meta name="lin-edition" content="{version}">'
-                    text = text.replace("</head>", marker + "</head>", 1)
-                    text = text.replace('src="/assets/blog.js"', f'src="/assets/blog.js?v={version}"', 1)
+                    if not reader:
+                        raise ValueError("Missing reader script in first public batch")
+                    stamp = f'<meta name="lin-run" content="{run_id}">'
+                    text = text.replace("</head>", marker + stamp + "</head>", 1)
+                    text = text.replace('src="/assets/blog.js"', f'src="/assets/{reader}"', 1)
+                    # Only duplicate the current edition. A versioned path avoids
+                    # edges that use the same cache entry for all query strings.
+                    write(edition_root, path, text.encode("utf-8"))
                 if path == "/assets/blog.js":
-                    text += "\n" + Path(__file__).with_name("freshness.js").read_text("utf-8")
+                    text += "\n" + freshness
+                    reader = "reader-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:20] + ".js"
+                    (root / "assets").mkdir(exist_ok=True)
+                    (root / "assets" / reader).write_bytes(text.encode("utf-8"))
                 write(root, path, text.encode("utf-8"))
                 paths.add(path)
         if not FIXED <= paths:
@@ -179,8 +192,9 @@ def verify():
             live = deployed()
             if live["version"] == expected and live["run_id"] == run:
                 home = read(TARGET + "/?check=" + uuid.uuid4().hex, "text/html")
-                if marker in home:
-                    print(f"Verified public homepage and version.json for run {run}.")
+                fresh = read(TARGET + "/editions/" + expected + "/", "text/html")
+                if marker in home and marker in fresh:
+                    print(f"Verified public homepage, versioned copy and version.json for run {run}.")
                     return
         except (URLError, TimeoutError, ValueError, KeyError):
             pass
