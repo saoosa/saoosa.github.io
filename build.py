@@ -3,6 +3,9 @@ import json
 import os
 import re
 import time
+import sys
+import tempfile
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
@@ -32,7 +35,8 @@ class NoRedirect(HTTPRedirectHandler):
 def read(url, expected):
     for attempt in range(3):
         try:
-            request = Request(url, headers={"User-Agent": "lin-pages/1.0 (public blog publisher)"})
+            request = Request(url, headers={"User-Agent": "lin-pages/2.0 (public blog publisher)",
+                                            "Cache-Control": "no-cache"})
             with build_opener(NoRedirect).open(request, timeout=28) as response:
                 if response.status != 200 or not response.headers.get_content_type().startswith(expected):
                     raise ValueError("Unexpected response type for public resource")
@@ -46,8 +50,22 @@ def read(url, expected):
             time.sleep(2 ** (attempt + 1))
 
 
+class EditionChanged(Exception):
+    pass
+
+
 def public_data(query=""):
-    return json.loads(read(SOURCE + "/published.json" + query, "application/json"))
+    url = SOURCE + "/published.json" + (query or "?check=" + uuid.uuid4().hex)
+    try:
+        return json.loads(read(url, "application/json"))
+    except HTTPError as error:
+        if error.code == 409:
+            raise EditionChanged() from error
+        raise
+
+
+def deployed():
+    return json.loads(read(TARGET + "/version.json?check=" + uuid.uuid4().hex, "application/json"))
 
 
 class Images(HTMLParser):
@@ -63,67 +81,120 @@ class Images(HTMLParser):
                     self.paths.add(link.path)
 
 
-def write(path, content):
+def write(root, path, content):
     name = unquote(path)
     if name not in FIXED and not DYNAMIC.fullmatch(name) and not IMAGE.fullmatch(name):
         raise ValueError("Unexpected publication path")
     if name.endswith("/"):
         name += "index.html"
-    dest = OUT / name[1:]
+    dest = root / name[1:]
     dest.parent.mkdir(parents=True, exist_ok=True)
     with dest.open("xb") as output:
         output.write(content)
 
 
-def build():
+def snapshot(root, run_id):
     manifest = public_data()
     version, parts = manifest["version"], manifest["parts"]
     if not re.fullmatch("[0-9a-f]{64}", version) or not 1 <= parts <= 10000:
         raise ValueError("Invalid publication manifest")
     if os.environ.get("GITHUB_EVENT_NAME") == "schedule":
         try:
-            live = json.loads(read(TARGET + "/version.json", "application/json"))
+            live = deployed()
             if live["version"] == version:
                 print("The public edition is up to date.")
-                return False
+                return None
         except (URLError, TimeoutError, ValueError, KeyError):
             pass
 
-    OUT.mkdir()
+    # Fresh staging on every attempt. Removed articles and images never survive.
     paths, media = set(), set()
 
     def batch(number):
         return public_data(f"?v={version}&part={number}")
 
     def copy_image(path):
-        write(path, read(SOURCE + path, "image/"))
+        try:
+            write(root, path, read(SOURCE + path, "image/"))
+        except HTTPError as error:
+            if error.code == 404 and public_data()["version"] != version:
+                raise EditionChanged() from error
+            raise
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         for result in pool.map(batch, range(parts)):
             if result["version"] != version:
-                raise ValueError("The edition changed while building")
+                raise EditionChanged()
             for path, text in result["files"].items():
                 if path.endswith(("/", ".html")):
                     page = Images()
                     page.feed(text)
                     media.update(page.paths)
-                write(path, text.encode("utf-8"))
+                    marker = f'<meta name="lin-edition" content="{version}">'
+                    text = text.replace("</head>", marker + "</head>", 1)
+                    text = text.replace('src="/assets/blog.js"', f'src="/assets/blog.js?v={version}"', 1)
+                if path == "/assets/blog.js":
+                    text += "\n" + Path(__file__).with_name("freshness.js").read_text("utf-8")
+                write(root, path, text.encode("utf-8"))
                 paths.add(path)
         if not FIXED <= paths:
             raise ValueError("Incomplete blog snapshot")
-        for post in json.loads((OUT / "index.json").read_text("utf-8")):
+        for post in json.loads((root / "index.json").read_text("utf-8")):
             if post["permalink"] not in paths:
                 raise ValueError("Missing published article")
         list(pool.map(copy_image, sorted(media)))
     if public_data()["version"] != version:
-        raise ValueError("The edition changed before publication")
-    (OUT / "version.json").write_text(json.dumps({"version": version}), encoding="utf-8")
+        raise EditionChanged()
+    (root / "version.json").write_text(json.dumps({"version": version, "run_id": run_id}), encoding="utf-8")
     print(f"Ready to publish {len(paths)} resources and {len(media)} uploads.")
-    return True
+    return version
+
+
+def build():
+    if OUT.exists():
+        raise FileExistsError("Use a clean working directory for the Pages build.")
+    for attempt in range(4):
+        with tempfile.TemporaryDirectory(dir=".") as staging:
+            root = Path(staging) / "site"
+            root.mkdir()
+            try:
+                version = snapshot(root, int(os.environ.get("GITHUB_RUN_ID", "0")))
+            except EditionChanged:
+                if attempt == 3:
+                    raise
+                print("Public content changed. Retrying with a clean snapshot.")
+                time.sleep(2)
+                continue
+            if version:
+                root.rename(OUT)
+            return version
+
+
+def verify():
+    expected = os.environ["EDITION"]
+    run = int(os.environ["GITHUB_RUN_ID"])
+    marker = f'<meta name="lin-edition" content="{expected}">'.encode()
+    for _ in range(24):
+        try:
+            live = deployed()
+            if live["version"] == expected and live["run_id"] == run:
+                home = read(TARGET + "/?check=" + uuid.uuid4().hex, "text/html")
+                if marker in home:
+                    print(f"Verified public homepage and version.json for run {run}.")
+                    return
+        except (URLError, TimeoutError, ValueError, KeyError):
+            pass
+        time.sleep(5)
+    raise RuntimeError("GitHub Pages did not serve this deployment in time.")
 
 
 if __name__ == "__main__":
-    changed = build()
+    if sys.argv[1:] == ["verify"]:
+        verify()
+        sys.exit(0)
+    version = build()
     if "GITHUB_OUTPUT" in os.environ:
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-            print("changed=" + str(changed).lower(), file=out)
+            print("changed=" + str(bool(version)).lower(), file=out)
+            if version:
+                print("version=" + version, file=out)
