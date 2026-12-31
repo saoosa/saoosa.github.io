@@ -8,14 +8,18 @@ import sys
 import tempfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urljoin, urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, Request
+from xml.etree import ElementTree
 
 SOURCE = "https://lin-learning-notes.memorablebarn257.chatgpt.site"
 TARGET = "https://saoosa.github.io"
+PROFILE = SOURCE + "/admin/#profile"
+PROFILE_REDIRECT = f'<meta http-equiv="refresh" content="0;url={PROFILE}">'
 OUT = Path("_site")
 FIXED = {
     "/", "/archives/", "/search/", "/tags/", "/faq/", "/404.html",
@@ -94,6 +98,29 @@ def write(root, path, content):
         output.write(content)
 
 
+def write_admin_entry(root):
+    # Keep /admin/ outside the export allowlist. Only this fixed redirect is public.
+    name = ElementTree.parse(root / "index.xml").findtext("channel/title") or ""
+    page = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="referrer" content="no-referrer">
+{PROFILE_REDIRECT}
+<title>博客资料 | {escape(name)}</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<p>正在打开博客资料。如果没有自动跳转，请<a href="{PROFILE}">进入管理后台</a>。</p>
+</body>
+</html>
+"""
+    (root / "admin").mkdir()
+    (root / "admin" / "index.html").write_text(page, encoding="utf-8")
+
+
 def snapshot(root, run_id):
     manifest = public_data()
     version, parts = manifest["version"], manifest["parts"]
@@ -158,6 +185,7 @@ def snapshot(root, run_id):
         list(pool.map(copy_image, sorted(media)))
     if public_data()["version"] != version:
         raise EditionChanged()
+    write_admin_entry(root)
     (root / "version.json").write_text(json.dumps({"version": version, "run_id": run_id}), encoding="utf-8")
     print(f"Ready to publish {len(paths)} resources and {len(media)} uploads.")
     return version
@@ -193,8 +221,9 @@ def verify():
             if live["version"] == expected and live["run_id"] == run:
                 home = read(TARGET + "/?check=" + uuid.uuid4().hex, "text/html")
                 fresh = read(TARGET + "/editions/" + expected + "/", "text/html")
-                if marker in home and marker in fresh:
-                    print(f"Verified public homepage, versioned copy and version.json for run {run}.")
+                admin = read(TARGET + "/admin/?check=" + uuid.uuid4().hex, "text/html")
+                if marker in home and marker in fresh and PROFILE_REDIRECT.encode() in admin:
+                    print(f"Verified homepage, versioned copy, version.json and admin redirect for run {run}.")
                     return
         except (URLError, TimeoutError, ValueError, KeyError):
             pass
