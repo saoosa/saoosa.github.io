@@ -20,6 +20,7 @@ SOURCE = "https://lin-learning-notes.memorablebarn257.chatgpt.site"
 TARGET = "https://saoosa.github.io"
 PROFILE = SOURCE + "/admin/#profile"
 PROFILE_REDIRECT = f'<meta http-equiv="refresh" content="0;url={PROFILE}">'
+CACHE_ROBOTS = '<meta name="robots" content="noindex,follow">'
 OUT = Path("_site")
 FIXED = {
     "/", "/archives/", "/search/", "/tags/", "/faq/", "/404.html",
@@ -169,7 +170,9 @@ def snapshot(root, run_id):
                     text = text.replace('src="/assets/blog.js"', f'src="/assets/{reader}"', 1)
                     # Only duplicate the current edition. A versioned path avoids
                     # edges that use the same cache entry for all query strings.
-                    write(edition_root, path, text.encode("utf-8"))
+                    # Recovery URLs are cache artifacts, never search destinations.
+                    recovery = text.replace("</head>", CACHE_ROBOTS + "</head>", 1)
+                    write(edition_root, path, recovery.encode("utf-8"))
                 if path == "/assets/blog.js":
                     text += "\n" + freshness
                     reader = "reader-" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:20] + ".js"
@@ -222,8 +225,11 @@ def verify():
                 home = read(TARGET + "/?check=" + uuid.uuid4().hex, "text/html")
                 fresh = read(TARGET + "/editions/" + expected + "/", "text/html")
                 admin = read(TARGET + "/admin/?check=" + uuid.uuid4().hex, "text/html")
-                if marker in home and marker in fresh and PROFILE_REDIRECT.encode() in admin:
-                    print(f"Verified homepage, versioned copy, version.json and admin redirect for run {run}.")
+                canonical = f'<link rel="canonical" href="{TARGET}/">'.encode()
+                if (marker in home and marker in fresh and PROFILE_REDIRECT.encode() in admin
+                        and canonical in home and canonical in fresh
+                        and CACHE_ROBOTS.encode() in fresh and CACHE_ROBOTS.encode() not in home):
+                    print(f"Verified canonical home, recovery copy, version and admin redirect for run {run}.")
                     return
         except (URLError, TimeoutError, ValueError, KeyError):
             pass
